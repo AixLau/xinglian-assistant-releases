@@ -1,0 +1,203 @@
+name: Windows TUN 验收
+
+on:
+  workflow_dispatch:
+    inputs:
+      asset_id:
+        description: Windows 安装包的 Release 资产 ID
+        type: string
+        required: true
+      sha256:
+        description: 安装包的 SHA-256
+        type: string
+        required: true
+      probe_id:
+        description: 验收程序的 Release 资产 ID
+        type: string
+        required: true
+      probe_sha256:
+        description: 验收程序的 SHA-256
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    # Draft release assets require push access. Only the download step gets the token.
+    permissions:
+      contents: write
+    runs-on: windows-2025
+    timeout-minutes: 13
+    steps:
+      - name: 下载并校验安装包和验收程序
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ inputs.asset_id }}
+          SHA256: ${{ inputs.sha256 }}
+          PROBE_ID: ${{ inputs.probe_id }}
+          PROBE_SHA256: ${{ inputs.probe_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Save-Asset([string]$Id, [string]$Hash, [string]$Name) {
+            if ($Id -notmatch '\A[0-9]+\z' -or $Hash -notmatch '\A[a-f0-9]{64}\z') {
+              throw 'Invalid asset ID or SHA-256'
+            }
+            $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/assets/$Id"
+            $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' }
+            $file = Join-Path $env:RUNNER_TEMP $Name
+            try {
+              Invoke-WebRequest -Uri $url -Headers $headers -OutFile $file -TimeoutSec 90
+            } catch { throw "Download failed for $Name" }
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $Hash) {
+              throw "Checksum mismatch for $Name"
+            }
+            Write-Host "$Name 校验通过"
+          }
+          Save-Asset $env:ASSET_ID $env:SHA256 'assistant-setup.exe'
+          Save-Asset $env:PROBE_ID $env:PROBE_SHA256 'xinglian-probe.exe'
+
+      - name: 安装助手并验证三轮虚拟网卡启停和网络恢复
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:ProgramFiles '星链AI 助手'
+          $installer = Join-Path $env:RUNNER_TEMP 'assistant-setup.exe'
+          $uninstaller = Join-Path $root 'uninstall.exe'
+          $core = Join-Path $root 'resources\mihomo.exe'
+          $service = 'XinglianAssistantNetwork'
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+              (Test-Path -LiteralPath $root) -or (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
+            throw 'Expected a clean hosted Windows runner with administrator rights'
+          }
+
+          function Get-NetworkState {
+            # Keep addresses in memory only. Include both IPv4 and IPv6 default routes.
+            $routes = @(Get-NetRoute -PolicyStore ActiveStore | Where-Object {
+              $_.DestinationPrefix -in @('0.0.0.0/0', '::/0')
+            })
+            if (!$routes.Count) { throw 'No default route' }
+            $dns = @(Get-DnsClientServerAddress | Where-Object {
+              $_.InterfaceIndex -in $routes.InterfaceIndex -and $_.ServerAddresses.Count
+            })
+            if (!$dns.Count) { throw 'No DNS servers on default interfaces' }
+            $routeKeys = $routes | ForEach-Object {
+              "$($_.InterfaceIndex)|$($_.DestinationPrefix)|$($_.NextHop)|$($_.RouteMetric)|$($_.InterfaceMetric)"
+            } | Sort-Object
+            $dnsKeys = $dns | ForEach-Object {
+              "$($_.InterfaceIndex)|$($_.AddressFamily)|$($_.ServerAddresses -join ',')"
+            } | Sort-Object
+            return @{ Routes = $routeKeys -join ';'; DNS = $dnsKeys -join ';' }
+          }
+
+          function Confirm-Connectivity {
+            try {
+              $answer = @(Resolve-DnsName -Name github.com -Type A -DnsOnly -NoHostsFile -QuickTimeout |
+                Where-Object Type -eq 'A')
+              if (!$answer.Count -or ($answer.IPAddress -match '^198\.18\.')) { throw 'No real answer' }
+            } catch { throw 'System DNS did not resolve a real address' }
+            # New connection without an HTTP proxy or any cached session.
+            $handler = [Net.Http.HttpClientHandler]::new()
+            $handler.UseProxy = $false
+            $client = [Net.Http.HttpClient]::new($handler)
+            $client.Timeout = [TimeSpan]::FromSeconds(12)
+            try {
+              $response = $client.GetAsync('https://github.com/', [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+              try { $null = $response.EnsureSuccessStatusCode() } finally { $response.Dispose() }
+            } catch { throw 'Direct HTTPS request failed' } finally { $client.Dispose() }
+          }
+
+          function Test-TunPresent {
+            return [bool](Get-NetAdapter -IncludeHidden | Where-Object Name -eq 'XinglianAI')
+          }
+
+          function Invoke-Probe {
+            $start = [Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = Join-Path $env:RUNNER_TEMP 'xinglian-probe.exe'
+            $start.WorkingDirectory = $env:RUNNER_TEMP
+            $start.ArgumentList.Add($core)
+            $start.UseShellExecute = $false
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $probe = [Diagnostics.Process]::Start($start)
+            try {
+              $output = $probe.StandardOutput.ReadToEndAsync()
+              $errors = $probe.StandardError.ReadToEndAsync()
+              $watch = [Diagnostics.Stopwatch]::StartNew()
+              $wasUp = $false
+              $starts = 0
+              while (!$probe.WaitForExit(150)) {
+                if ($watch.Elapsed.TotalSeconds -ge 300) { throw 'TUN probe timed out' }
+                # Poll the adapter directly. Three independent transitions are required.
+                $up = [bool]([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+                  Where-Object { $_.Name -eq 'XinglianAI' -and $_.OperationalStatus -eq 'Up' })
+                if ($up -and !$wasUp) {
+                  $starts++
+                  Write-Host "第 $starts 轮已检测到 XinglianAI 网卡"
+                }
+                $wasUp = $up
+              }
+              if (!$errors.Wait(3000) -or !$output.Wait(3000)) { throw 'Probe output timed out' }
+              foreach ($line in ($errors.Result -split '\r?\n')) {
+                if (!$line) { continue }
+                # Only the probe's fixed diagnostics are intended for this public log.
+                if ($line -match '(?:\d{1,3}\.){3}\d|(?:[a-f\d]{0,4}:){2}|[a-z\d_-]{30,}|Bearer |Authorization') {
+                  Write-Host 'Probe diagnostic redacted'
+                } else { Write-Host "Probe: $line" }
+              }
+              $round = 0
+              foreach ($line in ($output.Result -split '\r?\n')) {
+                if (!$line) { continue }
+                if ($line -notmatch '^round=([1-3]) start_ms=([0-9]+) stop_ms=([0-9]+)$' -or [int]$Matches[1] -ne ($round + 1)) {
+                  throw 'Invalid probe timing data'
+                }
+                $round++
+                Write-Host $line
+              }
+              if ($probe.ExitCode -ne 0) { throw "Probe failed with exit code $($probe.ExitCode)" }
+              if ($round -ne 3 -or $starts -ne 3) { throw 'Expected three timed TUN transitions' }
+            } finally {
+              if (!$probe.HasExited) {
+                $probe.Kill($true)
+                if (!$probe.WaitForExit(10000)) { throw 'Probe did not exit after timeout' }
+              }
+              $probe.Dispose()
+            }
+          }
+
+          if (Test-TunPresent) { throw 'Unexpected pre-existing XinglianAI adapter' }
+          $before = Get-NetworkState
+          Confirm-Connectivity
+          Write-Host '测试前默认路由、DNS 和 HTTPS 检查通过'
+          try {
+            $setup = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+            if ($setup.ExitCode -ne 0) { throw 'Silent installation failed' }
+            if ((Get-Service -Name $service).Status -ne 'Running' -or !(Test-Path -LiteralPath $core -PathType Leaf)) {
+              throw 'Expected the installed service and network core'
+            }
+            if (Test-TunPresent) { throw 'Idle service created a TUN adapter' }
+            Write-Host '安装完成，系统服务正在运行'
+            try {
+              Invoke-Probe
+            } finally {
+              $release = [Diagnostics.Stopwatch]::StartNew()
+              while ((Test-TunPresent) -and $release.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 250 }
+              if (Test-TunPresent) { throw 'TUN adapter was not removed' }
+              $after = Get-NetworkState
+              if ($before.Routes -ne $after.Routes) { throw 'Default routes changed' }
+              if ($before.DNS -ne $after.DNS) { throw 'DNS settings changed' }
+              Confirm-Connectivity
+              Write-Host '测试后网卡已移除，默认路由、DNS 和 HTTPS 已恢复'
+            }
+          } finally {
+            if (Test-Path -LiteralPath $uninstaller) {
+              $remove = Start-Process -FilePath $uninstaller -ArgumentList '/S' -PassThru -Wait
+              if ($remove.ExitCode -ne 0 -or (Get-Service -Name $service -ErrorAction SilentlyContinue) -or
+                  (Test-Path -LiteralPath $core)) { throw 'Service or network core removal failed' }
+              Write-Host '助手及系统服务已卸载'
+            }
+          }

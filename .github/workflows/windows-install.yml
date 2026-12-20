@@ -12,7 +12,7 @@ on:
         type: string
         required: true
       version:
-        description: '预期版本号，例如 0.1.9'
+        description: '预期版本号，例如 0.1.10'
         type: string
         required: true
 
@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        install: [clean, from-0.1.8]
+        install: [clean, from-0.1.8, from-0.1.9]
     steps:
       - name: 下载并核对安装包
         shell: pwsh
@@ -63,6 +63,7 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP 'assistant-setup.exe'
           $uninstall = Join-Path $root 'uninstall.exe'
           $name = 'XinglianAssistantNetwork'
+          $core = Join-Path $root 'resources\mihomo.exe'
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (Test-Path -LiteralPath $root) -or
               (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
             throw 'Expected a clean hosted Windows runner'
@@ -71,6 +72,37 @@ jobs:
             $p = Start-Process -FilePath $File -ArgumentList $Params -Wait -PassThru
             Write-Host "$File $Params exited with $($p.ExitCode)"
             if ($p.ExitCode -ne 0) { throw 'Setup failed' }
+          }
+          function Get-InstalledCore {
+              Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" | Where-Object ExecutablePath -eq $core
+          }
+
+          function Assert-Idle($service) {
+              $processes = @(Get-InstalledCore)
+              if ($processes.Count -ne 1 -or $processes[0].ParentProcessId -ne $service.ProcessId) {
+                  throw 'Expected exactly one idle network core owned by the installed service'
+              }
+              $process = $processes[0]
+              if ($process.CommandLine -notmatch '(?:^|\s)-f\s+-(?:\s|$)' -or
+                  $process.CommandLine -match '--?config[=\s]') {
+                  throw 'The network core must receive its configuration via stdin'
+              }
+              if (Get-NetAdapter -IncludeHidden | Where-Object Name -eq 'XinglianAI') {
+                  throw 'Idle service created a TUN adapter'
+              }
+              if ((Get-NetTCPConnection -State Listen | Where-Object OwningProcess -eq $process.ProcessId) -or
+                  (Get-NetUDPEndpoint | Where-Object OwningProcess -eq $process.ProcessId)) {
+                  throw 'Idle network core opened a TCP or UDP port'
+              }
+              $homes = @(Get-ChildItem -LiteralPath $root -Directory -Force -Filter '.xl-*')
+              if ($homes.Count -ne 1 -or (Get-ChildItem -LiteralPath $homes[0].FullName -Recurse -Force -File |
+                  Where-Object Name -ne 'cache.db')) {
+                  throw 'Unexpected persistent data in the core working directory'
+              }
+              $after = @(Get-InstalledCore)
+              if ($after.Count -ne 1 -or $after[0].ProcessId -ne $process.ProcessId) {
+                  throw 'Idle network core exited or restarted during verification'
+              }
           }
           function Confirm-Installation {
             $svc = Get-CimInstance Win32_Service -Filter "Name='$name'"
@@ -82,26 +114,46 @@ jobs:
             $version = (Get-Item -LiteralPath (Join-Path $root 'xinglian-assistant.exe')).VersionInfo.ProductVersion
             Write-Host "Installed version $version"
             if ($version -notin @($env:EXPECTED_VERSION, "$env:EXPECTED_VERSION.0")) { throw 'Incorrect application version' }
-            $core = Join-Path $root 'resources\sing-box.exe'
-            if (!(Test-Path -LiteralPath $core -PathType Leaf)) { throw 'Missing network core' }
-            if (Get-Process -Name sing-box -ErrorAction SilentlyContinue | Where-Object Path -eq $core) {
-              throw 'Unexpected tunnel while idle'
+            foreach ($file in 'xinglian-assistant.exe', 'xinglian-network-service.exe',
+                'resources\mihomo.exe', 'resources\mihomo-LICENSE.txt', 'resources\mihomo-NOTICE.txt') {
+                if (!(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) { throw "Missing $file" }
+            }
+            if (Get-ChildItem -LiteralPath (Join-Path $root 'resources') -Filter 'sing-box*') {
+                throw 'Upgrade left files from the previous core'
+            }
+            Assert-Idle $svc
+            if ((Get-FileHash -LiteralPath $core).Hash -ne '91252a65f22b21fe9185872f38b58e793c994bd2a3749df2327612c827eef292') {
+              throw 'The installed core does not match the expected Windows x64 release'
             }
           }
           try {
-            if ($env:SCENARIO -eq 'from-0.1.8') {
-              $base = Join-Path $env:RUNNER_TEMP 'assistant-0.1.8.exe'
-              $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/assistant-v0.1.8/xinglian-assistant-x86_64-pc-windows-msvc.exe"
+            if ($env:SCENARIO -ne 'clean') {
+              $versions = @{
+                '0.1.8' = '2d2f9c182e900f81c24e8cebde7c183536fa555ea6eb4565e7ef9dc61bf3352a'
+                '0.1.9' = '20171cd50aadde391d5fb0d73ef2e64468596edacdf912ed37a2625f26121e6f'
+              }
+              $previous = $env:SCENARIO.Substring(5)
+              $base = Join-Path $env:RUNNER_TEMP "assistant-$previous.exe"
+              $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/assistant-v$previous/xinglian-assistant-x86_64-pc-windows-msvc.exe"
               Invoke-WebRequest -Uri $url -OutFile $base -TimeoutSec 90
-              if ((Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash -ne '2d2f9c182e900f81c24e8cebde7c183536fa555ea6eb4565e7ef9dc61bf3352a') {
+              if ((Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash -ne $versions[$previous]) {
                 throw 'Previous installer checksum mismatch'
               }
-              $oldRoot = Join-Path $env:RUNNER_TEMP '旧版\星链AI 助手'
-              Invoke-Setup $base @('/S',"/D=$oldRoot")
+              if ($previous -eq '0.1.8') {
+                $oldRoot = Join-Path $env:RUNNER_TEMP '旧版\星链AI 助手'
+                Invoke-Setup $base @('/S',"/D=$oldRoot")
+              } else {
+                $oldRoot = $root
+                Invoke-Setup $base @('/S')
+                if ((Get-Service -Name $name).Status -ne 'Running' -or
+                    !(Test-Path -LiteralPath (Join-Path $root 'resources\sing-box.exe') -PathType Leaf)) {
+                  throw 'Expected the previous machine installation and running network service'
+                }
+              }
               $oldApp = Join-Path $oldRoot 'xinglian-assistant.exe'
               $oldVersion = (Get-Item -LiteralPath $oldApp).VersionInfo.ProductVersion
               Write-Host "Upgrading $oldVersion from $oldRoot"
-              if ($oldVersion -notin @('0.1.8','0.1.8.0')) { throw 'Unexpected previous version' }
+              if ($oldVersion -notin @($previous,"$previous.0")) { throw 'Unexpected previous version' }
               Invoke-Setup $installer @('/P','/UPDATE')
               $desktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
               $link = Join-Path $desktop '星链AI 助手.lnk'
@@ -130,8 +182,8 @@ jobs:
           } finally {
             if (Test-Path -LiteralPath $uninstall) { Invoke-Setup $uninstall @('/S') }
           }
-          if ((Get-Service -Name $name -ErrorAction SilentlyContinue) -or
-              (Test-Path -LiteralPath (Join-Path $root 'xinglian-network-service.exe'))) {
-            throw 'Network service was not removed'
+          if ((Get-Service -Name $name -ErrorAction SilentlyContinue) -or (Get-InstalledCore) -or
+              (Test-Path -LiteralPath $root) -or (Get-NetAdapter -IncludeHidden | Where-Object Name -eq 'XinglianAI')) {
+              throw 'Uninstall left an application directory, service, network core or adapter'
           }
           Write-Host "$env:SCENARIO installation, upgrade and removal passed"

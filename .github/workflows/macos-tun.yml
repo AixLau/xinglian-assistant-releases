@@ -1,0 +1,192 @@
+name: macOS TUN 验收
+
+on:
+  workflow_dispatch:
+    inputs:
+      asset_id:
+        description: macOS Apple Silicon DMG 的 Release 资产 ID
+        type: string
+        required: true
+      sha256:
+        description: DMG 的 SHA-256
+        type: string
+        required: true
+      probe_id:
+        description: 验收程序的 Release 资产 ID
+        type: string
+        required: true
+      probe_sha256:
+        description: 验收程序的 SHA-256
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    # Draft assets require push rights. Only the download step receives the token.
+    permissions:
+      contents: write
+    runs-on: macos-15
+    timeout-minutes: 13
+    steps:
+      - name: 下载并校验磁盘映像和验收程序
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ inputs.asset_id }}
+          SHA256: ${{ inputs.sha256 }}
+          PROBE_ID: ${{ inputs.probe_id }}
+          PROBE_SHA256: ${{ inputs.probe_sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          download_asset() {
+            local id="$1" expected="$2" file="$RUNNER_TEMP/$3"
+            [[ "$id" =~ ^[0-9]+$ && "$expected" =~ ^[0-9a-f]{64}$ ]] || exit 1
+            curl -q --silent --fail --location --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --max-time 120 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$id" \
+              -o "$file" || { echo "Download failed for $3"; exit 1; }
+            [[ "$(shasum -a 256 "$file" | awk '{print $1}')" == "$expected" ]] ||
+              { echo "Checksum mismatch for $3"; exit 1; }
+            echo "$3 校验通过"
+          }
+          download_asset "$ASSET_ID" "$SHA256" assistant.dmg
+          download_asset "$PROBE_ID" "$PROBE_SHA256" tun-probe
+
+      - name: 核对应用包并独立观察三轮真实 TUN 启停
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$(uname -m)" == arm64 ]]
+          dmg="$RUNNER_TEMP/assistant.dmg"
+          probe="$RUNNER_TEMP/tun-probe"
+          chmod 700 "$probe"
+          mount_dir="$(mktemp -d "$RUNNER_TEMP/assistant.XXXXXXXX")"
+          hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mount_dir" -quiet
+          trap 'hdiutil detach "$mount_dir" -quiet' EXIT
+          contents="$mount_dir/星链AI 助手.app/Contents"
+          info="$contents/Info.plist"
+          app="$contents/MacOS/xinglian-assistant"
+          resources="$contents/Resources/resources"
+          core="$resources/mihomo"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")" == 0.1.10 ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info")" == me.aixlau.assistant ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info")" == xinglian-assistant ]]
+          for binary in "$app" "$core" "$probe"; do
+            [[ -f "$binary" && -x "$binary" && ! -L "$binary" ]]
+            [[ "$(lipo -archs "$binary")" == arm64 ]]
+          done
+          [[ -s "$resources/mihomo-LICENSE.txt" && -s "$resources/mihomo-NOTICE.txt" ]]
+          [[ ! -e "$core.exe" && -z "$(find "$contents" -iname 'sing-box*' -print -quit)" ]]
+          [[ "$(shasum -a 256 "$core" | awk '{print $1}')" == 86ac208e2530c6da0b79350d9aa652fea216f096b432d54e1e4670e4ccb24120 ]]
+          LC_ALL=C grep -aFq -- '--xinglian-network-helper' "$app"
+          echo '已核对 0.1.10 应用、授权入口和 Apple Silicon 网络组件'
+
+          # Keep addresses, process details and raw probe output out of public logs.
+          sudo -n /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root \
+            /usr/bin/python3 -I - "$probe" "$core" <<'PY'
+          import os, re, signal, subprocess, sys, tempfile, time
+
+          def require(ok, error):
+              if not ok:
+                  raise SystemExit(error)
+
+          def read(*args):
+              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      text=True, timeout=15)
+              require(result.returncode == 0, f'{args[0]} failed')
+              return result.stdout
+
+          def network():
+              route = read('/sbin/route', '-n', 'get', 'default')
+              default = re.findall(r'^\s*(gateway|interface):\s*(\S+)', route, re.M)
+              dns = re.findall(r'^\s*nameserver\[\d+\]\s*:\s*(\S+)', read('/usr/sbin/scutil', '--dns'), re.M)
+              require(any(k == 'interface' for k, _ in default) and dns, 'No default route or DNS')
+              return default, dns
+
+          def connectivity():
+              result = read('/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', 'github.com')
+              ips = re.findall(r'^\s*ip_address:\s*(\S+)', result, re.M)
+              require(ips and not any(ip.startswith('198.18.') for ip in ips), 'System DNS failed')
+              read('/usr/bin/curl', '-q', '-fs', '--noproxy', '*', '--connect-timeout', '5',
+                   '--max-time', '12', '-o', '/dev/null', 'https://github.com/')
+
+          def adapters():
+              config = read('/sbin/ifconfig', '-a')
+              return dict(re.findall(r'^(utun\d+):([^\n]*(?:\n[ \t][^\n]*)*)', config, re.M))
+
+          def cores():
+              result = subprocess.run(['/usr/bin/pgrep', '-x', 'mihomo'], capture_output=True, timeout=3)
+              require(result.returncode in (0, 1), 'Cannot inspect network core')
+              return set(result.stdout.split())
+
+          def observe(process):
+              deadline = time.monotonic() + 300
+              live = None
+              resident = None
+              rounds = 0
+              while process.poll() is None:
+                  require(time.monotonic() < deadline, 'Probe timed out')
+                  current = adapters()
+                  if live is not None and live not in current:
+                      rounds += 1
+                      print(f'第 {rounds} 轮虚拟网卡已移除', flush=True)
+                      live = None
+                  for name in current.keys() - baseline:
+                      entry = current[name]
+                      if 'UP' not in entry.partition('\n')[0] or not re.search(r'\binet\s+198\.18\.', entry):
+                          continue
+                      if name != live:
+                          require(live is None and rounds < 3, 'Unexpected extra TUN')
+                          live = name
+                          pids = cores()
+                          require(len(pids) == 1 and (resident is None or resident == pids),
+                                  'The same network core must run all three rounds')
+                          resident = pids
+                          print(f'第 {rounds + 1} 轮虚拟网卡已启用', flush=True)
+                  time.sleep(0.15)
+              return rounds
+
+          def restored():
+              deadline = time.monotonic() + 20
+              while time.monotonic() < deadline:
+                  if set(adapters()) == baseline and not cores() and network() == before:
+                      connectivity()
+                      print('已确认虚拟网卡和内核退出，默认路由、DNS 和 HTTPS 检查通过')
+                      return
+                  time.sleep(0.25)
+              raise SystemExit('Interfaces, core, default route or DNS not restored')
+
+          require(not cores(), 'Unexpected pre-existing network core')
+          baseline = set(adapters())
+          before = network()
+          connectivity()
+          print('测试前默认路由、DNS 和 HTTPS 检查通过', flush=True)
+          with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+              process = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL,
+                                         stdout=output, stderr=errors, start_new_session=True)
+              try:
+                  rounds = observe(process)
+              finally:
+                  if process.poll() is None:
+                      # The probe and its children own a dedicated process group.
+                      os.killpg(process.pid, signal.SIGTERM)
+                      try:
+                          process.wait(timeout=8)
+                      except subprocess.TimeoutExpired:
+                          os.killpg(process.pid, signal.SIGKILL)
+                          process.wait(timeout=3)
+                  restored()
+              output.seek(0)
+              lines = output.read(4096).splitlines()
+              for index, line in enumerate(lines, 1):
+                  pattern = rb'round=%d start_ms=\d+ stop_ms=\d+' % index
+                  require(index <= 3 and re.fullmatch(pattern, line), 'Invalid probe timing data')
+                  print(line.decode('ascii'))
+              require(process.returncode == 0, f'Probe failed with exit code {process.returncode}')
+              require(rounds == 3 and len(lines) == 3, 'Expected three complete TUN cycles')
+          PY
