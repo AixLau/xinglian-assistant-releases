@@ -27,6 +27,10 @@ jobs:
       contents: write
     runs-on: windows-2025
     timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        install: [clean, from-0.1.8]
     steps:
       - name: 下载并核对安装包
         shell: pwsh
@@ -51,6 +55,7 @@ jobs:
       - name: 验证全新安装、覆盖升级和卸载
         shell: pwsh
         env:
+          SCENARIO: ${{ matrix.install }}
           EXPECTED_VERSION: ${{ inputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -84,7 +89,26 @@ jobs:
             }
           }
           try {
-            Invoke-Setup $installer @('/S')
+            if ($env:SCENARIO -eq 'from-0.1.8') {
+              $base = Join-Path $env:RUNNER_TEMP 'assistant-0.1.8.exe'
+              $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/assistant-v0.1.8/xinglian-assistant-x86_64-pc-windows-msvc.exe"
+              Invoke-WebRequest -Uri $url -OutFile $base -TimeoutSec 90
+              if ((Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash -ne '2d2f9c182e900f81c24e8cebde7c183536fa555ea6eb4565e7ef9dc61bf3352a') {
+                throw 'Previous installer checksum mismatch'
+              }
+              $oldRoot = Join-Path $env:RUNNER_TEMP '旧版\星链AI 助手'
+              Invoke-Setup $base @('/S',"/D=$oldRoot")
+              $oldApp = Join-Path $oldRoot 'xinglian-assistant.exe'
+              $oldVersion = (Get-Item -LiteralPath $oldApp).VersionInfo.ProductVersion
+              Write-Host "Upgrading $oldVersion from $oldRoot"
+              if ($oldVersion -notin @('0.1.8','0.1.8.0')) { throw 'Unexpected previous version' }
+              Invoke-Setup $installer @('/P','/UPDATE')
+              $link = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) '星链AI 助手.lnk'
+              $target = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
+              if ($target -ne (Join-Path $root 'xinglian-assistant.exe')) { throw 'Incorrect system shortcut' }
+            } else {
+              Invoke-Setup $installer @('/S')
+            }
             Confirm-Installation
             Invoke-Setup $installer @('/S','/UPDATE')
             Confirm-Installation
@@ -99,4 +123,4 @@ jobs:
               (Test-Path -LiteralPath (Join-Path $root 'xinglian-network-service.exe'))) {
             throw 'Network service was not removed'
           }
-          Write-Host 'Clean install, upgrade and removal passed'
+          Write-Host "$env:SCENARIO installation, upgrade and removal passed"
