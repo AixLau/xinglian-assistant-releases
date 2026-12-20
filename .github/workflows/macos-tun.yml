@@ -91,7 +91,14 @@ jobs:
           [[ ! -e "$core.exe" && -z "$(find "$contents" -iname 'sing-box*' -print -quit)" ]]
           [[ "$(shasum -a 256 "$core" | awk '{print $1}')" == 86ac208e2530c6da0b79350d9aa652fea216f096b432d54e1e4670e4ccb24120 ]]
           LC_ALL=C grep -aFq -- '--xinglian-network-service' "$app"
-          /usr/bin/codesign --verify --strict "$app"
+          # The service is installed as a standalone copy of the Mach-O.
+          # Its kernel identity must be identical to the desktop executable.
+          helper="$RUNNER_TEMP/assistant-service"
+          cp "$app" "$helper"
+          /usr/bin/codesign --verify --strict "$helper"
+          cdhash() { /usr/bin/codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
+          expected=$(cdhash "$app")
+          [[ ${#expected} == 40 && "$expected" == "$(cdhash "$helper")" ]]
           echo "已核对 $EXPECTED_VERSION 应用、服务入口和 Apple Silicon 网络组件"
 
           # Keep addresses, process details and raw probe output out of public logs.
