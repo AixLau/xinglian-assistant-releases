@@ -16,11 +16,15 @@ on:
         type: string
         required: true
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   verify:
+    if: github.ref == 'refs/heads/main'
+    # GitHub requires push rights for draft assets. Only the download
+    # step receives the job token. The installer never sees the token.
+    permissions:
+      contents: write
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
