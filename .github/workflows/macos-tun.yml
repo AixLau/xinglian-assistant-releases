@@ -3,6 +3,10 @@ name: macOS TUN 验收
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: '预期版本号，例如 0.1.11'
+        type: string
+        required: true
       asset_id:
         description: macOS Apple Silicon DMG 的 Release 资产 ID
         type: string
@@ -59,6 +63,8 @@ jobs:
 
       - name: 核对应用包并独立观察三轮真实 TUN 启停
         shell: bash
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$(uname -m)" == arm64 ]]
@@ -73,7 +79,8 @@ jobs:
           app="$contents/MacOS/xinglian-assistant"
           resources="$contents/Resources/resources"
           core="$resources/mihomo"
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")" == 0.1.10 ]]
+          [[ "$EXPECTED_VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")" == "$EXPECTED_VERSION" ]]
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info")" == me.aixlau.assistant ]]
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info")" == xinglian-assistant ]]
           for binary in "$app" "$core" "$probe"; do
@@ -83,8 +90,9 @@ jobs:
           [[ -s "$resources/mihomo-LICENSE.txt" && -s "$resources/mihomo-NOTICE.txt" ]]
           [[ ! -e "$core.exe" && -z "$(find "$contents" -iname 'sing-box*' -print -quit)" ]]
           [[ "$(shasum -a 256 "$core" | awk '{print $1}')" == 86ac208e2530c6da0b79350d9aa652fea216f096b432d54e1e4670e4ccb24120 ]]
-          LC_ALL=C grep -aFq -- '--xinglian-network-helper' "$app"
-          echo '已核对 0.1.10 应用、授权入口和 Apple Silicon 网络组件'
+          LC_ALL=C grep -aFq -- '--xinglian-network-service' "$app"
+          /usr/bin/codesign --verify --strict "$app"
+          echo "已核对 $EXPECTED_VERSION 应用、服务入口和 Apple Silicon 网络组件"
 
           # Keep addresses, process details and raw probe output out of public logs.
           sudo -n /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root \
