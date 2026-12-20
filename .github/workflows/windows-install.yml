@@ -1,0 +1,98 @@
+name: Windows 安装验收
+
+on:
+  workflow_dispatch:
+    inputs:
+      asset_id:
+        description: '本仓库 Windows 安装包的 Release 资产 ID'
+        type: string
+        required: true
+      sha256:
+        description: '安装包的 SHA-256'
+        type: string
+        required: true
+      version:
+        description: '预期版本号，例如 0.1.9'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 7
+    steps:
+      - name: 下载并核对安装包
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ inputs.asset_id }}
+          SHA256: ${{ inputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:ASSET_ID -notmatch '^[0-9]+$' -or $env:SHA256 -notmatch '^[a-f0-9]{64}$') {
+            throw 'Invalid asset ID or SHA-256'
+          }
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/assets/$env:ASSET_ID"
+          $installer = Join-Path $env:RUNNER_TEMP 'assistant-setup.exe'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' }
+          Invoke-WebRequest -Uri $url -Headers $headers -OutFile $installer -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $env:SHA256) {
+            throw 'Installer checksum mismatch'
+          }
+          Write-Host "Verified SHA-256 $env:SHA256"
+
+      - name: 验证全新安装、覆盖升级和卸载
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:ProgramFiles '星链AI 助手'
+          $installer = Join-Path $env:RUNNER_TEMP 'assistant-setup.exe'
+          $uninstall = Join-Path $root 'uninstall.exe'
+          $name = 'XinglianAssistantNetwork'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (Test-Path -LiteralPath $root) -or
+              (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
+            throw 'Expected a clean hosted Windows runner'
+          }
+          function Invoke-Setup([string]$File, [string[]]$Params) {
+            $p = Start-Process -FilePath $File -ArgumentList $Params -Wait -PassThru
+            Write-Host "$File $Params exited with $($p.ExitCode)"
+            if ($p.ExitCode -ne 0) { throw 'Setup failed' }
+          }
+          function Confirm-Installation {
+            $svc = Get-CimInstance Win32_Service -Filter "Name='$name'"
+            $svc | Format-List Name,State,StartMode,StartName,PathName,ProcessId
+            if ($svc.State -ne 'Running' -or $svc.StartMode -ne 'Auto' -or $svc.StartName -ne 'LocalSystem' -or
+                $svc.PathName.Trim('"') -ne (Join-Path $root 'xinglian-network-service.exe')) {
+              throw 'Incorrect service configuration'
+            }
+            $version = (Get-Item -LiteralPath (Join-Path $root 'xinglian-assistant.exe')).VersionInfo.ProductVersion
+            Write-Host "Installed version $version"
+            if ($version -notin @($env:EXPECTED_VERSION, "$env:EXPECTED_VERSION.0")) { throw 'Incorrect application version' }
+            $core = Join-Path $root 'resources\sing-box.exe'
+            if (!(Test-Path -LiteralPath $core -PathType Leaf)) { throw 'Missing network core' }
+            if (Get-Process -Name sing-box -ErrorAction SilentlyContinue | Where-Object Path -eq $core) {
+              throw 'Unexpected tunnel while idle'
+            }
+          }
+          try {
+            Invoke-Setup $installer @('/S')
+            Confirm-Installation
+            Invoke-Setup $installer @('/S','/UPDATE')
+            Confirm-Installation
+          } catch {
+            Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue | Select-Object Name, Length
+            Get-Service -Name $name -ErrorAction SilentlyContinue | Format-List Name,Status
+            throw
+          } finally {
+            if (Test-Path -LiteralPath $uninstall) { Invoke-Setup $uninstall @('/S') }
+          }
+          if ((Get-Service -Name $name -ErrorAction SilentlyContinue) -or
+              (Test-Path -LiteralPath (Join-Path $root 'xinglian-network-service.exe'))) {
+            throw 'Network service was not removed'
+          }
+          Write-Host 'Clean install, upgrade and removal passed'
