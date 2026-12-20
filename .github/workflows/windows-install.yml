@@ -103,8 +103,19 @@ jobs:
               Write-Host "Upgrading $oldVersion from $oldRoot"
               if ($oldVersion -notin @('0.1.8','0.1.8.0')) { throw 'Unexpected previous version' }
               Invoke-Setup $installer @('/P','/UPDATE')
-              $link = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) '星链AI 助手.lnk'
-              $target = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
+              $desktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
+              $link = Join-Path $desktop '星链AI 助手.lnk'
+              $shell = New-Object -ComObject Shell.Application
+              foreach ($folder in @('CommonDesktopDirectory','CommonPrograms','DesktopDirectory','Programs')) {
+                $dir = [Environment]::GetFolderPath($folder)
+                Get-ChildItem -LiteralPath $dir -Filter '*AI*.lnk' | ForEach-Object {
+                  $path = $shell.NameSpace($dir).ParseName($_.Name).GetLink.Path
+                  Write-Host "$folder $($_.Name) -> $path"
+                }
+              }
+              if (!(Test-Path -LiteralPath $link -PathType Leaf)) { throw 'Missing system shortcut' }
+              $target = $shell.NameSpace($desktop).ParseName('星链AI 助手.lnk').GetLink.Path
+              Write-Host "System shortcut target: $target"
               if ($target -ne (Join-Path $root 'xinglian-assistant.exe')) { throw 'Incorrect system shortcut' }
             } else {
               Invoke-Setup $installer @('/S')
