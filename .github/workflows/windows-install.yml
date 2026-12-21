@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        install: [clean, from-0.1.8, from-0.1.9, from-0.1.10]
+        install: [clean, from-0.1.8, from-0.1.9, from-0.1.10, from-0.1.11]
     steps:
       - name: 下载并核对安装包
         shell: pwsh
@@ -132,6 +132,7 @@ jobs:
                 '0.1.8' = '2d2f9c182e900f81c24e8cebde7c183536fa555ea6eb4565e7ef9dc61bf3352a'
                 '0.1.9' = '20171cd50aadde391d5fb0d73ef2e64468596edacdf912ed37a2625f26121e6f'
                 '0.1.10' = '4eca0033c7e37a1c2e1238981a7e59bf5ec62ea6ab459094a26b39b66be01e4a'
+                '0.1.11' = '7cd5dcca83f7eec5f0bef082f2f4fffd1be52f3fb47465dec6576ff4e4d13614'
               }
               $previous = $env:SCENARIO.Substring(5)
               $base = Join-Path $env:RUNNER_TEMP "assistant-$previous.exe"
@@ -146,7 +147,7 @@ jobs:
               } else {
                 $oldRoot = $root
                 Invoke-Setup $base @('/S')
-                $oldCore = if ($previous -eq '0.1.10') { 'resources\mihomo.exe' } else { 'resources\sing-box.exe' }
+                $oldCore = if ($previous -in @('0.1.10','0.1.11')) { 'resources\mihomo.exe' } else { 'resources\sing-box.exe' }
                 if ((Get-Service -Name $name).Status -ne 'Running' -or
                     !(Test-Path -LiteralPath (Join-Path $root $oldCore) -PathType Leaf)) {
                   throw 'Expected the previous machine installation and running network service'
