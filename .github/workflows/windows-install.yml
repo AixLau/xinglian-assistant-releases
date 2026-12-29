@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        install: [clean, from-0.1.8, from-0.1.9, from-0.1.10, from-0.1.11]
+        install: [clean, from-0.1.8, from-0.1.9, from-0.1.10, from-0.1.11, from-0.1.14]
     steps:
       - name: 下载并核对安装包
         shell: pwsh
@@ -77,51 +77,22 @@ jobs:
               Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" | Where-Object ExecutablePath -eq $core
           }
 
-          function Assert-Idle($service) {
-              $processes = @(Get-InstalledCore)
-              if ($processes.Count -ne 1 -or $processes[0].ParentProcessId -ne $service.ProcessId) {
-                  throw 'Expected exactly one idle network core owned by the installed service'
-              }
-              $process = $processes[0]
-              if ($process.CommandLine -notmatch '(?:^|\s)-f\s+-(?:\s|$)' -or
-                  $process.CommandLine -match '--?config[=\s]') {
-                  throw 'The network core must receive its configuration via stdin'
-              }
-              if (Get-NetAdapter -IncludeHidden | Where-Object Name -eq 'XinglianAI') {
-                  throw 'Idle service created a TUN adapter'
-              }
-              if ((Get-NetTCPConnection -State Listen | Where-Object OwningProcess -eq $process.ProcessId) -or
-                  (Get-NetUDPEndpoint | Where-Object OwningProcess -eq $process.ProcessId)) {
-                  throw 'Idle network core opened a TCP or UDP port'
-              }
-              $homes = @(Get-ChildItem -LiteralPath $root -Directory -Force -Filter '.xl-*')
-              if ($homes.Count -ne 1 -or (Get-ChildItem -LiteralPath $homes[0].FullName -Recurse -Force -File |
-                  Where-Object Name -ne 'cache.db')) {
-                  throw 'Unexpected persistent data in the core working directory'
-              }
-              $after = @(Get-InstalledCore)
-              if ($after.Count -ne 1 -or $after[0].ProcessId -ne $process.ProcessId) {
-                  throw 'Idle network core exited or restarted during verification'
-              }
-          }
           function Confirm-Installation {
-            $svc = Get-CimInstance Win32_Service -Filter "Name='$name'"
-            $svc | Format-List Name,State,StartMode,StartName,PathName,ProcessId
-            if ($svc.State -ne 'Running' -or $svc.StartMode -ne 'Auto' -or $svc.StartName -ne 'LocalSystem' -or
-                $svc.PathName.Trim('"') -ne (Join-Path $root 'xinglian-network-service.exe')) {
-              throw 'Incorrect service configuration'
+            if ((Get-Service -Name $name -ErrorAction SilentlyContinue) -or
+                (Test-Path -LiteralPath (Join-Path $root 'xinglian-network-service.exe')) -or
+                (Get-InstalledCore) -or (Get-NetAdapter -IncludeHidden | Where-Object Name -eq 'XinglianAI')) {
+              throw 'Unexpected legacy service, network core process or adapter'
             }
             $version = (Get-Item -LiteralPath (Join-Path $root 'xinglian-assistant.exe')).VersionInfo.ProductVersion
             Write-Host "Installed version $version"
             if ($version -notin @($env:EXPECTED_VERSION, "$env:EXPECTED_VERSION.0")) { throw 'Incorrect application version' }
-            foreach ($file in 'xinglian-assistant.exe', 'xinglian-network-service.exe',
+            foreach ($file in 'xinglian-assistant.exe',
                 'resources\mihomo.exe', 'resources\mihomo-LICENSE.txt', 'resources\mihomo-NOTICE.txt') {
                 if (!(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) { throw "Missing $file" }
             }
             if (Get-ChildItem -LiteralPath (Join-Path $root 'resources') -Filter 'sing-box*') {
                 throw 'Upgrade left files from the previous core'
             }
-            Assert-Idle $svc
             if ((Get-FileHash -LiteralPath $core).Hash -ne '91252a65f22b21fe9185872f38b58e793c994bd2a3749df2327612c827eef292') {
               throw 'The installed core does not match the expected Windows x64 release'
             }
@@ -132,6 +103,7 @@ jobs:
                 '0.1.8' = '2d2f9c182e900f81c24e8cebde7c183536fa555ea6eb4565e7ef9dc61bf3352a'
                 '0.1.9' = '20171cd50aadde391d5fb0d73ef2e64468596edacdf912ed37a2625f26121e6f'
                 '0.1.10' = '4eca0033c7e37a1c2e1238981a7e59bf5ec62ea6ab459094a26b39b66be01e4a'
+                '0.1.14' = 'c0a03e4824d2d4d248c4cb5574541ddf54bfd53ed6ee3a12fb9fe1b3213c82f7'
                 '0.1.11' = '7cd5dcca83f7eec5f0bef082f2f4fffd1be52f3fb47465dec6576ff4e4d13614'
               }
               $previous = $env:SCENARIO.Substring(5)
@@ -147,7 +119,7 @@ jobs:
               } else {
                 $oldRoot = $root
                 Invoke-Setup $base @('/S')
-                $oldCore = if ($previous -in @('0.1.10','0.1.11')) { 'resources\mihomo.exe' } else { 'resources\sing-box.exe' }
+                $oldCore = if ($previous -in @('0.1.10','0.1.11','0.1.14')) { 'resources\mihomo.exe' } else { 'resources\sing-box.exe' }
                 if ((Get-Service -Name $name).Status -ne 'Running' -or
                     !(Test-Path -LiteralPath (Join-Path $root $oldCore) -PathType Leaf)) {
                   throw 'Expected the previous machine installation and running network service'

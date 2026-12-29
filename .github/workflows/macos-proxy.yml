@@ -1,0 +1,125 @@
+name: macOS 系统代理 验收
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '预期版本号，例如 0.1.11'
+        type: string
+        required: true
+      asset_id:
+        description: macOS Apple Silicon DMG 的 Release 资产 ID
+        type: string
+        required: true
+      sha256:
+        description: DMG 的 SHA-256
+        type: string
+        required: true
+      probe_id:
+        description: 验收程序的 Release 资产 ID
+        type: string
+        required: true
+      probe_sha256:
+        description: 验收程序的 SHA-256
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    # Draft assets require push rights. Only the download step receives the token.
+    permissions:
+      contents: write
+    runs-on: macos-15
+    timeout-minutes: 13
+    steps:
+      - name: 下载并校验磁盘映像和验收程序
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ inputs.asset_id }}
+          SHA256: ${{ inputs.sha256 }}
+          PROBE_ID: ${{ inputs.probe_id }}
+          PROBE_SHA256: ${{ inputs.probe_sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          download_asset() {
+            local id="$1" expected="$2" file="$RUNNER_TEMP/$3"
+            [[ "$id" =~ ^[0-9]+$ && "$expected" =~ ^[0-9a-f]{64}$ ]] || exit 1
+            curl -q --silent --fail --location --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --max-time 120 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$id" \
+              -o "$file" || { echo "Download failed for $3"; exit 1; }
+            [[ "$(shasum -a 256 "$file" | awk '{print $1}')" == "$expected" ]] ||
+              { echo "Checksum mismatch for $3"; exit 1; }
+            echo "$3 校验通过"
+          }
+          download_asset "$ASSET_ID" "$SHA256" assistant.dmg
+          download_asset "$PROBE_ID" "$PROBE_SHA256" proxy-probe
+
+      - name: 核对应用包并独立观察三轮系统代理启停
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$(uname -m)" == arm64 ]]
+          dmg="$RUNNER_TEMP/assistant.dmg"
+          probe="$RUNNER_TEMP/proxy-probe"
+          chmod 700 "$probe"
+          mount_dir="$(mktemp -d "$RUNNER_TEMP/assistant.XXXXXXXX")"
+          hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mount_dir" -quiet
+          trap 'hdiutil detach "$mount_dir" -quiet' EXIT
+          contents="$mount_dir/星链AI 助手.app/Contents"
+          info="$contents/Info.plist"
+          app="$contents/MacOS/xinglian-assistant"
+          resources="$contents/Resources/resources"
+          core="$resources/mihomo"
+          [[ "$EXPECTED_VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")" == "$EXPECTED_VERSION" ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info")" == me.aixlau.assistant ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info")" == xinglian-assistant ]]
+          for binary in "$app" "$core" "$probe"; do
+            [[ -f "$binary" && -x "$binary" && ! -L "$binary" ]]
+            [[ "$(lipo -archs "$binary")" == arm64 ]]
+          done
+          [[ -s "$resources/mihomo-LICENSE.txt" && -s "$resources/mihomo-NOTICE.txt" ]]
+          [[ ! -e "$core.exe" && -z "$(find "$contents" -iname 'sing-box*' -print -quit)" ]]
+          [[ "$(shasum -a 256 "$core" | awk '{print $1}')" == 86ac208e2530c6da0b79350d9aa652fea216f096b432d54e1e4670e4ccb24120 ]]
+          codesign --verify --strict --deep "$mount_dir/星链AI 助手.app"
+          python3 -I - "$app" <<'PY'
+          import subprocess, struct, json, sys
+          def frame(data):
+              payload = json.dumps(data).encode()
+              return struct.pack('>I', len(payload)) + payload
+          request = frame(dict(username='0', credential='invalid', relay='https://relay.aixlau.me', expires_at=0))
+          run = subprocess.run([sys.argv[1], '--xinglian-system-proxy'], input=request, capture_output=True, timeout=25)
+          if run.returncode != 1 or not run.stdout.startswith(frame('Ready')):
+              raise SystemExit('Packaged worker did not reject invalid authorization after startup')
+          print('Packaged worker startup and rejection passed')
+          PY
+          python3 -I - "$probe" <<'PY'
+          import subprocess, sys
+          def proxy():
+              return subprocess.check_output(['/usr/sbin/scutil', '--proxy'], text=True)
+          before = proxy()
+          with subprocess.Popen([sys.argv[1]], stdout=subprocess.PIPE, text=True) as proc:
+              for cycle in range(3):
+                  line = proc.stdout.readline().split()
+                  if len(line) != 2 or line[0] != 'active':
+                      raise SystemExit('System proxy was not activated')
+                  import time
+                  time.sleep(0.5)
+                  current = proxy()
+                  for scheme in ('HTTP','HTTPS'):
+                      if any(f'{scheme}{key} : {value}' not in current for key,value in [('Enable','1'),('Proxy','127.0.0.1'),('Port',line[1])]):
+                          raise SystemExit('Unexpected proxy endpoint')
+                  if proc.stdout.readline().strip() != 'restored' or proxy() != before:
+                      raise SystemExit('Proxy preferences were not restored')
+                  print(f'Cycle {cycle + 1} succeeded')
+              if proc.wait(timeout=10) != 0: raise SystemExit('Probe failed')
+          PY
