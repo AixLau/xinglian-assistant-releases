@@ -111,7 +111,7 @@ jobs:
           def proxy():
               return subprocess.check_output(['/usr/sbin/scutil', '--proxy'], text=True)
           before = proxy()
-          with subprocess.Popen([sys.argv[1]], stdout=subprocess.PIPE, text=True) as proc:
+          with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
               for cycle in range(3):
                   line = proc.stdout.readline().split()
                   if len(line) != 2 or line[0] != 'active':
@@ -124,6 +124,8 @@ jobs:
                           raise SystemExit('Unexpected proxy endpoint')
                   if proc.stdout.readline().strip() != 'restored' or proxy() != before:
                       raise SystemExit('Proxy preferences were not restored')
+                  proc.stdin.write("ok\n")
+                  proc.stdin.flush()
                   print(f'Cycle {cycle + 1} succeeded')
               if proc.wait(timeout=10) != 0: raise SystemExit('Probe failed')
           PY
