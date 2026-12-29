@@ -102,8 +102,12 @@ jobs:
               raise SystemExit('Packaged worker did not reject invalid authorization after startup')
           print('Packaged worker startup and rejection passed')
           PY
-          python3 -I - "$probe" <<'PY'
-          import subprocess, sys
+          # The hosted VM has no operator to confirm the macOS network permission prompt.
+          # Only the checksum-verified preference probe runs with authorization.
+          sudo -n /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root \
+            RUNNER_ENVIRONMENT=github-hosted GITHUB_ACTIONS=true /usr/bin/python3 -I - "$probe" <<'PY'
+          import signal, subprocess, sys
+          signal.alarm(60)
           def proxy():
               return subprocess.check_output(['/usr/sbin/scutil', '--proxy'], text=True)
           before = proxy()
